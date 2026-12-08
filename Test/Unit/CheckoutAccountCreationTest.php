@@ -18,6 +18,7 @@ use Magento\Framework\Phrase;
 use Magento\Quote\Model\Quote;
 use Magento\Quote\Model\Quote\Address;
 use Magento\Sales\Model\Order;
+use Magento\Sales\Model\Order\Address as OrderAddress;
 use Magento\Store\Model\Store;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
@@ -106,15 +107,40 @@ class CheckoutAccountCreationTest extends TestCase
         $repository->expects(self::once())->method('save')->willReturnCallback(
             function (CustomerInterface $customer): CustomerInterface {
                 self::assertSame(2, $customer->getWebsiteId());
+                self::assertSame(3, $customer->getGroupId());
                 return $customer->setId(42);
             }
         );
         $sender->expects(self::once())->method('sendPasswordResetEmail');
         $subject->execute(new Observer(['event' => new Event(['quote' => $quote, 'order' => $order])]));
         self::assertSame(42, $quote->getCustomerId());
-        self::assertSame(0, $quote->getCustomerIsGuest());
+        self::assertFalse($quote->getCustomerIsGuest());
         self::assertSame(3, $quote->getCustomerGroupId());
+    }
+
+    public function testNewAccountTurnsTheConvertedGuestOrderIntoACustomerOrder(): void
+    {
+        [$subject, $repository, $quote, $order] = $this->submission();
+        $repository->method('get')->willThrowException(new NoSuchEntityException());
+        $repository->method('save')->willReturnCallback(
+            fn (CustomerInterface $customer): CustomerInterface => $customer->setId(42)
+        );
+        // The order is converted from the guest quote before the observer runs.
+        $order->setCustomerIsGuest(1)->setCustomerGroupId(0)->setCustomerEmail('existing@example.com');
+        $shipping = $this->orderAddress();
+        $billing = $this->orderAddress();
+        $order->setData('addresses', [$shipping, $billing]);
+
+        $subject->execute(new Observer(['event' => new Event(['quote' => $quote, 'order' => $order])]));
+
         self::assertSame(42, $order->getCustomerId());
+        self::assertSame(0, $order->getCustomerIsGuest());
+        self::assertSame(3, $order->getCustomerGroupId());
+        self::assertSame('existing@example.com', $order->getCustomerEmail());
+        self::assertSame('Test', $order->getCustomerFirstname());
+        self::assertSame('Customer', $order->getCustomerLastname());
+        self::assertSame(42, $shipping->getCustomerId());
+        self::assertSame(42, $billing->getCustomerId());
     }
 
     public function testConcurrentDuplicateDoesNotLogOrAttachExistingCustomer(): void
@@ -173,6 +199,11 @@ class CheckoutAccountCreationTest extends TestCase
         $subject->execute(new Observer(['event' => new Event(['quote' => $quote, 'order' => $order])]));
     }
 
+    private function orderAddress(): OrderAddress
+    {
+        return $this->getMockBuilder(OrderAddress::class)->disableOriginalConstructor()->onlyMethods([])->getMock();
+    }
+
     private function submission(bool $checked = true): array
     {
         $repository = $this->createMock(CustomerRepositoryInterface::class);
@@ -182,13 +213,18 @@ class CheckoutAccountCreationTest extends TestCase
         $store->method('getWebsiteId')->willReturn(2);
         $store->method('getId')->willReturn(5);
         $quote =$this->getMockBuilder(Quote::class)->disableOriginalConstructor()
-            ->onlyMethods(['getStore', 'getBillingAddress'])->getMock();
+            ->onlyMethods(['getStore', 'getBillingAddress', 'setCustomer'])->getMock();
         $quote->method('getStore')->willReturn($store);
+        // Quote::setCustomer() copies the customer fields with services a unit test doesn't have.
+        $quote->method('setCustomer')->willReturnCallback(
+            fn (CustomerInterface $customer): Quote => $quote->setCustomerId($customer->getId())
+        );
         $quote->setStoreId(5)->setCustomerEmail('existing@example.com')->setCustomerIsGuest(1);
         $address = $this->getMockBuilder(Address::class)->disableOriginalConstructor()->onlyMethods([])->getMock();
         $address->setFirstname('Test')->setLastname('Customer');
         $quote->method('getBillingAddress')->willReturn($address);
         $order = $this->getMockBuilder(Order::class)->disableOriginalConstructor()->onlyMethods([])->getMock();
+        $order->setData('addresses', [$this->orderAddress()]);
         $factory = $this->createMock(CustomerInterfaceFactory::class);
         $customer = $this->getMockBuilder(\Magento\Customer\Model\Data\Customer::class)
             ->disableOriginalConstructor()->onlyMethods([])->getMock();
