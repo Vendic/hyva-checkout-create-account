@@ -13,8 +13,10 @@ use Magento\Framework\Exception\AlreadyExistsException;
 use Magento\Framework\Exception\NoSuchEntityException;
 use Magento\Customer\Api\AccountManagementInterface;
 use Magento\Customer\Api\CustomerRepositoryInterface;
+use Magento\Customer\Api\Data\CustomerInterface;
 use Magento\Customer\Api\Data\CustomerInterfaceFactory;
 use Magento\Quote\Model\Quote;
+use Magento\Sales\Model\Order;
 use Magento\Checkout\Model\Session as CheckoutSession;
 use Psr\Log\LoggerInterface;
 use Vendic\HyvaCheckoutCreateAccount\Magewire\Checkbox;
@@ -54,22 +56,47 @@ class ConvertGuestToCustomer implements ObserverInterface
             return;
         }
 
-        // Attach the new customer to the quote and hence to the order.
-        $quote->setCustomerId($customer->getId())
-            ->setCustomerIsGuest(0)
-            // Ideally we should make this configurable.
-            ->setCustomerGroupId($this->newAccountConfig->getDefaultCustomerGroup((int)$quote->getStoreId()));
+        // The order was already converted from the guest quote, so assign both to the new customer.
+        $quote->setCustomer($customer)
+            ->setCustomerIsGuest(false)
+            ->setCustomerGroupId((int)$customer->getGroupId());
 
-        /** @var \Magento\Sales\Model\Order $order */
+        /** @var Order $order */
         $order = $observer->getEvent()->getOrder();
-        $order->setCustomerId($customer->getId());
+        $this->assignOrderToCustomer($order, $customer);
 
         if ($this->newAccountConfig->sendPasswordMailEnabled()) {
             $this->emailSender->sendPasswordResetEmail($customer);
         }
     }
 
-    private function createNewCustomerFromQuote(Quote $quote): ?\Magento\Customer\Api\Data\CustomerInterface
+    /**
+     * Set the customer fields that Magento\Sales\Model\Order\CustomerAssignment sets.
+     *
+     * The order placement that follows this event saves the order, so it is not saved here.
+     *
+     * @param Order $order
+     * @param CustomerInterface $customer
+     * @return void
+     */
+    private function assignOrderToCustomer(Order $order, CustomerInterface $customer): void
+    {
+        $order->setCustomerId((int)$customer->getId())
+            ->setCustomerIsGuest(0)
+            ->setCustomerEmail($customer->getEmail())
+            ->setCustomerFirstname($customer->getFirstname())
+            ->setCustomerLastname($customer->getLastname())
+            ->setCustomerMiddlename($customer->getMiddlename())
+            ->setCustomerPrefix($customer->getPrefix())
+            ->setCustomerSuffix($customer->getSuffix())
+            ->setCustomerGroupId((int)$customer->getGroupId());
+
+        foreach ($order->getAddresses() as $address) {
+            $address->setCustomerId((int)$customer->getId());
+        }
+    }
+
+    private function createNewCustomerFromQuote(Quote $quote): ?CustomerInterface
     {
         $customer = $this->customerFactory->create();
         $email = $quote->getCustomerEmail();
@@ -77,7 +104,8 @@ class ConvertGuestToCustomer implements ObserverInterface
         $customer->setWebsiteId((int)$quote->getStore()->getWebsiteId())
             ->setEmail($email)
             ->setFirstname($quote->getBillingAddress()->getFirstname())
-            ->setLastname($quote->getBillingAddress()->getLastname());
+            ->setLastname($quote->getBillingAddress()->getLastname())
+            ->setGroupId($this->newAccountConfig->getDefaultCustomerGroup((int)$quote->getStoreId()));
 
         try {
             if ($this->customerExists($email, (int)$customer->getWebsiteId())) {
